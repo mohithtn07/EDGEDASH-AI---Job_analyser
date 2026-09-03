@@ -1,0 +1,68 @@
+name: EdgeDash Daily Cycle
+
+on:
+  schedule:
+    # 06:00 IST (India Standard Time, UTC+5:30) = 00:30 UTC
+    # If your timezone differs, adjust: https://crontab.guru
+    - cron: "30 0 * * *"   # 00:30 UTC = 06:00 IST
+
+  # Manual trigger — use this to test without waiting for tomorrow morning
+  # GitHub UI: Actions tab → EdgeDash Daily Cycle → Run workflow
+  workflow_dispatch:
+
+# Hard job timeout — rule 51: idempotent, stays inside free-tier limits
+# 10 minutes is the cap; the cycle itself completes in under 3 minutes normally
+jobs:
+  run-cycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    # No retry: rule 36 caps retries inside the cycle at MAX_VERIFY_RETRIES=1.
+    # A workflow-level retry would multiply that cap — so there is none here.
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Migrate database
+        # Safe to run repeatedly — CREATE TABLE IF NOT EXISTS on every table.
+        # Runs BEFORE the cycle so a fresh Postgres database is never a crash.
+        run: python -m edgedash.storage --migrate
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # Rule 48: no step prints or echoes these values.
+          # GitHub masks secrets in logs automatically.
+
+      - name: Run cycle
+        run: python run_cycle.py
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+      - name: Health check
+        # Runs AFTER the cycle. If unhealthy, the job fails → GitHub notification.
+        # Never blocks the cycle itself because it runs last.
+        run: python -m edgedash.health
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+
+      - name: Upload cycle log
+        # Upload the log as a downloadable artifact so you can read what happened
+        # without SSH access. Available for 7 days after the run.
+        if: always()    # upload even on failure — that's when you need it most
+        uses: actions/upload-artifact@v4
+        with:
+          name: cycle-log-${{ github.run_id }}
+          path: cycle.log
+          if-no-files-found: ignore
+          retention-days: 7
