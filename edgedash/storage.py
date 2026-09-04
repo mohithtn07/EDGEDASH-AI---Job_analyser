@@ -939,21 +939,22 @@ if __name__ == "__main__":
 
     load_dotenv()
 
-    # Re-read after dotenv is loaded
-    _DATABASE_URL = os.environ.get("DATABASE_URL")
-    _BACKEND = "postgres" if _DATABASE_URL else "sqlite"
+    # Re-detect backend after dotenv loads (module-level _BACKEND may be stale)
+    import os as _os
+    _active_url = _os.environ.get("DATABASE_URL")
+    _active_backend = "postgres" if _active_url else "sqlite"
 
     if "--migrate" in sys.argv:
         from edgedash.config import load_config
         cfg = load_config()
-        print(f"Running migration on {_BACKEND}…")
+        print(f"Running migration on {_active_backend}…")
         init_db(cfg.db_path)
         print("Migration complete. Tables created (or already exist).")
 
     elif "--check" in sys.argv:
         from edgedash.config import load_config
         cfg = load_config()
-        print(f"Backend : {_BACKEND}")
+        print(f"Backend : {_active_backend}")
 
         try:
             counts = get_table_counts(cfg.db_path)
