@@ -35,6 +35,7 @@ logging.basicConfig(
 
 from edgedash.config import load_config
 from edgedash.orchestrator import run_cycle
+from edgedash import storage as _storage
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -115,13 +116,80 @@ if __name__ == "__main__":
     if args.explain:
         _print_explain(config)
 
-    outcome = run_cycle(
-        config,
-        dry_run=args.dry_run,
-        force_agents=args.force_agents or [],
-    )
+    # --- Monitoring: record run start ---
+    import uuid as _uuid
+    _run_id = str(_uuid.uuid4())
+    _run_started = datetime.now(timezone.utc).isoformat()
+    # Ensure the table exists before writing (safe if already exists)
+    try:
+        _storage.init_db(config.db_path)
+    except Exception:
+        pass
+
+    _outcome = "unknown"
+    _error_msg = None
+    try:
+        outcome = run_cycle(
+            config,
+            dry_run=args.dry_run,
+            force_agents=args.force_agents or [],
+        )
+        _outcome = outcome
+    except Exception as _exc:
+        _outcome = "failed"
+        _error_msg = f"{type(_exc).__name__}: {_exc}"
+        raise
+    finally:
+        # --- Monitoring: record run finish ---
+        # This block ALWAYS runs, even on failure.
+        # Any exception here is swallowed so it never crashes the pipeline.
+        try:
+            _run_finished = datetime.now(timezone.utc).isoformat()
+            from datetime import datetime as _dt
+            _t0 = _dt.fromisoformat(_run_started)
+            _t1 = _dt.fromisoformat(_run_finished)
+            _dur = round((_t1 - _t0).total_seconds(), 1)
+
+            # Read counters from the most recent cycle_log entries
+            _fetcher_rows  = _storage.get_recent_cycle_summaries(config.db_path, limit=20)
+            _fetch_touched = 0
+            _score_touched = 0
+            _fail_count    = 0
+            _gemini_calls  = None   # not tracked at run_cycle level
+
+            for _row in _fetcher_rows:
+                _agent = (_row.get("agent") or "")
+                _rt    = _row.get("records_touched") or 0
+                _st    = _row.get("status") or ""
+                # Only look at log entries from this run (started after _run_started)
+                _row_ts = _row.get("started_at") or ""
+                if _row_ts < _run_started:
+                    break
+                if "Fetcher" in _agent:
+                    _fetch_touched += _rt
+                if "Scorer" in _agent:
+                    _score_touched += _rt
+                if _st == "failed":
+                    _fail_count += 1
+
+            _storage.upsert_pipeline_run(config.db_path, {
+                "run_id":            _run_id,
+                "started_at":        _run_started,
+                "finished_at":       _run_finished,
+                "duration_seconds":  _dur,
+                "listings_fetched":  _fetch_touched or None,
+                "duplicates_skipped": None,   # not tracked at this level
+                "listings_scored":   _score_touched or None,
+                "gemini_calls":      _gemini_calls,
+                "failures":          _fail_count or None,
+                "status":            _outcome,
+                "error_message":     _error_msg,
+                "source":            "live",
+            })
+        except Exception:
+            pass   # monitoring errors must never crash the pipeline
 
     # "nothing_to_do" is a success — exit 0, no warnings (rule 28)
-    if outcome == "partial":
+    if _outcome == "partial":
         sys.exit(1)
     sys.exit(0)

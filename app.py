@@ -116,12 +116,21 @@ def _get_gap_snapshot():
 @st.cache_data(ttl=30)
 def _get_totals():
     from edgedash import storage as s
-    import sqlite3
     with s._connect(cfg.db_path) as conn:
         total   = conn.execute("SELECT COUNT(*) FROM listings").fetchone()[0]
         scored  = conn.execute("SELECT COUNT(*) FROM listings WHERE fit_score IS NOT NULL").fetchone()[0]
         latest  = conn.execute("SELECT MAX(fetched_at) FROM listings").fetchone()[0]
     return total, scored, latest
+
+@st.cache_data(ttl=30)
+def _get_gap_headline():
+    from edgedash import storage as s
+    return s.get_gap_headline(cfg.db_path)
+
+@st.cache_data(ttl=30)
+def _get_run_stats(limit: int = 30):
+    from edgedash import storage as s
+    return s.get_cycle_run_stats(cfg.db_path, limit=limit)
 
 # ---------------------------------------------------------------------------
 # Helper: parse verdict / outcome from cycle_log notes field
@@ -196,7 +205,7 @@ if newest_cycle:
         )
 
 # Header metrics
-col1, col2, col3, col4 = st.columns(4)
+col1, col2, col3, col4, col5 = st.columns(5)
 col1.metric("Total listings", total_listings)
 col2.metric("Scored", total_scored)
 col3.metric("Last fetch", (latest_fetch or "never")[:19])
@@ -206,6 +215,38 @@ if last_passing:
     col4.metric("Last verified cycle", last_pass_ts)
 else:
     col4.metric("Last verified cycle", "none yet")
+
+_gap_headline = _get_gap_headline()
+if _gap_headline:
+    col5.metric(
+        f"Blocked by {_gap_headline['most_common_skill']}",
+        _gap_headline["listings_blocked"],
+    )
+else:
+    col5.metric("Top skill-gap listings", "—")
+
+st.divider()
+
+# ---------------------------------------------------------------------------
+# ── Section 1b: Run stats (table + chart)
+# ---------------------------------------------------------------------------
+
+st.subheader("Run stats")
+st.caption("Every cycle_summary row — duration and records touched. Failures stay visible.")
+
+_run_stats = _get_run_stats(30)
+if not _run_stats:
+    st.info("No cycles yet. Run `python run_cycle.py` to start.")
+else:
+    import pandas as pd
+
+    _stats_df = pd.DataFrame(_run_stats)
+    st.dataframe(_stats_df, use_container_width=True, hide_index=True)
+
+    _chart_df = _stats_df.copy()
+    _chart_df["finished_at"] = _chart_df["finished_at"].astype(str)
+    _chart_df = _chart_df.set_index("finished_at")[["records_touched", "duration_s"]]
+    st.line_chart(_chart_df)
 
 st.divider()
 
@@ -297,6 +338,14 @@ with col_left:
 with col_right:
     st.subheader("Top 10 Skill Gaps")
     gaps = _get_gap_snapshot()
+    if _gap_headline:
+        st.caption(
+            f"Most common missing skill: **{_gap_headline['most_common_skill']}** "
+            f"({_gap_headline['listings_blocked']} listings). "
+            f"Average listings blocked per gap skill: "
+            f"**{_gap_headline['avg_listings_blocked']}** "
+            f"(from snapshot `{_gap_headline['computed_at']}`)."
+        )
     if not gaps:
         st.info("No gap snapshot yet. Run a full cycle first.")
     else:
@@ -424,6 +473,227 @@ if st.button("Ask", type="primary") or st.session_state.get("ask_question"):
                             )
                     elif answer.answerable:
                         st.info("No rows returned for this query.")
+
+st.divider()
+
+# ---------------------------------------------------------------------------
+# ── Section 5: Pipeline Health
+# ---------------------------------------------------------------------------
+
+st.subheader("Pipeline Health")
+st.caption(
+    "Monitoring data for every daily GitHub Actions run. "
+    "Backfilled historical runs show duration and status only — "
+    "counters (fetched, scored) are only available for new runs."
+)
+
+
+@st.cache_data(ttl=60)
+def _get_pipeline_runs(limit: int = 90):
+    from edgedash import storage as s
+    return s.get_pipeline_runs(cfg.db_path, limit=limit)
+
+
+@st.cache_data(ttl=60)
+def _get_pipeline_summary():
+    from edgedash import storage as s
+    return s.get_pipeline_run_summary(cfg.db_path)
+
+
+_pr_summary = _get_pipeline_summary()
+_pr_runs    = _get_pipeline_runs(90)
+
+if not _pr_runs:
+    st.info(
+        "No pipeline run data yet. "
+        "Run `python scripts/backfill_pipeline_runs.py --repo owner/repo` to backfill, "
+        "or wait for the next daily cycle."
+    )
+else:
+    # Header metrics
+    ph_col1, ph_col2, ph_col3, ph_col4 = st.columns(4)
+    ph_col1.metric("Total runs recorded",  _pr_summary.get("total_runs", 0))
+    ph_col2.metric("Success rate",
+                   f"{_pr_summary.get('success_rate', 0):.1f}%" if _pr_summary.get("success_rate") is not None else "—")
+    ph_col3.metric("Avg duration",
+                   f"{_pr_summary.get('avg_duration', 0):.0f}s" if _pr_summary.get("avg_duration") is not None else "—")
+    ph_col4.metric("Last status", _pr_summary.get("last_status") or "—")
+
+    import pandas as pd
+
+    _pr_df = pd.DataFrame(_pr_runs)
+    _pr_df["started_at"] = _pr_df["started_at"].astype(str).str[:16]
+
+    # Chart 1: Run duration over time
+    st.markdown("**Run duration over time (seconds)**")
+    _dur_df = _pr_df[["started_at", "duration_seconds"]].dropna(subset=["duration_seconds"])
+    if not _dur_df.empty:
+        st.line_chart(_dur_df.set_index("started_at")["duration_seconds"])
+    else:
+        st.info("No duration data yet — available after the next live run.")
+
+    # Chart 2: Listings fetched vs scored
+    st.markdown("**Listings fetched vs scored per run**")
+    _counts_df = _pr_df[["started_at", "listings_fetched", "listings_scored"]].copy()
+    _counts_df = _counts_df.dropna(subset=["listings_fetched", "listings_scored"], how="all")
+    if not _counts_df.empty:
+        st.bar_chart(_counts_df.set_index("started_at")[["listings_fetched", "listings_scored"]])
+    else:
+        st.info("Fetched/scored counts not available for backfilled rows — available after the next live run.")
+
+    # Chart 3: Failures per run
+    st.markdown("**Failures per run**")
+    _fail_df = _pr_df[["started_at", "failures"]].dropna(subset=["failures"])
+    if not _fail_df.empty:
+        st.bar_chart(_fail_df.set_index("started_at")["failures"])
+    else:
+        st.info("Failure counts not available for backfilled rows — available after the next live run.")
+
+    # Chart 4: Success rate rolling window
+    st.markdown("**Run status**")
+    _status_df = _pr_df[["started_at", "status"]].copy()
+    _status_df["success"] = (_status_df["status"] == "complete").astype(int)
+    if not _status_df.empty:
+        st.dataframe(
+            _status_df[["started_at", "status"]],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    # Raw table (expandable)
+    with st.expander("All pipeline run rows"):
+        st.dataframe(_pr_df, use_container_width=True, hide_index=True)
+
+st.divider()
+
+# ---------------------------------------------------------------------------
+# ── Section 6: Job Clusters
+# ---------------------------------------------------------------------------
+
+st.subheader("Job Clusters")
+st.caption(
+    "Unsupervised clustering of job listings by title + extracted skills. "
+    "Embeddings: sentence-transformers all-MiniLM-L6-v2. "
+    "Cluster count chosen by silhouette score (k = 3–10)."
+)
+
+if st.button("Run clustering (this may take 30–60s on first run)"):
+    with st.spinner("Loading embeddings and clustering…"):
+        try:
+            from edgedash.clustering import run_clustering
+            from edgedash.agents.gap_analyzer import _attach_facts
+            from edgedash import storage as _s
+
+            # Load all scored listings
+            _cl_listings = _s.get_listings(cfg.db_path, limit=5000, min_score=0)
+            _cl_listings = [r for r in _cl_listings if r.get("fit_score") is not None]
+
+            if len(_cl_listings) < 6:
+                st.warning(
+                    f"Only {len(_cl_listings)} scored listings — need at least 6 to cluster. "
+                    "Run more cycles to score more listings."
+                )
+            else:
+                # Build facts_by_id from extraction cache
+                _lw_facts = _attach_facts(_cl_listings, cfg.db_path)
+                _facts_by_id = {
+                    item["listing"]["id"]: item["facts"]
+                    for item in _lw_facts
+                }
+
+                _result = run_clustering(
+                    listings=_cl_listings,
+                    facts_by_id=_facts_by_id,
+                    my_skills=cfg.my_skills,
+                )
+
+                # Store result in session so the UI renders without re-running
+                st.session_state["cluster_result"] = _result
+
+        except ImportError as _ie:
+            st.error(
+                f"Missing dependency: {_ie}\n\n"
+                "Install with:  `pip install sentence-transformers`  "
+                "and optionally `pip install umap-learn` for better 2D projection."
+            )
+        except Exception as _ce:
+            st.error(f"Clustering failed: {_ce}")
+
+_cr = st.session_state.get("cluster_result")
+if _cr is not None:
+    import pandas as pd
+
+    # --- Silhouette scores chart ---
+    st.markdown("**Silhouette score vs k**")
+    _sil_df = pd.DataFrame([
+        {"k": k, "silhouette": s}
+        for k, s in sorted(_cr.silhouette_scores.items())
+    ])
+    if not _sil_df.empty:
+        st.line_chart(_sil_df.set_index("k")["silhouette"])
+    st.caption(
+        f"Best k = **{_cr.best_k}** · silhouette = **{_cr.best_silhouette:.3f}** "
+        f"(1.0 = perfect separation, 0 = overlapping, negative = wrong assignment). "
+        f"Reduction method: **{_cr.reduction_method}**. "
+        f"n = {len(_cr.listing_ids)} listings."
+    )
+
+    if _cr.best_silhouette < 0.1:
+        st.warning(
+            f"Silhouette score is {_cr.best_silhouette:.3f}, which is low. "
+            "The clusters overlap significantly — treat cluster assignments as "
+            "exploratory rather than definitive. This is common with small datasets."
+        )
+
+    # --- Cluster summary table ---
+    st.markdown("**Cluster summary**")
+    _cluster_rows = []
+    for lbl, name, size in zip(
+        sorted(set(_cr.cluster_labels)),
+        _cr.cluster_names,
+        _cr.cluster_sizes,
+    ):
+        closest_tag = " ← closest to your skills" if lbl == _cr.closest_cluster else ""
+        _cluster_rows.append({
+            "cluster": lbl,
+            "name": name + closest_tag,
+            "size": size,
+        })
+    st.dataframe(pd.DataFrame(_cluster_rows), use_container_width=True, hide_index=True)
+
+    if _cr.closest_cluster is not None:
+        _closest_name = _cr.cluster_names[_cr.closest_cluster]
+        st.success(
+            f"**Cluster closest to your skills** ({', '.join(cfg.my_skills)}): "
+            f"cluster {_cr.closest_cluster} — *{_closest_name}*"
+        )
+
+    # --- 2D scatter plot ---
+    st.markdown(f"**2D job map ({_cr.reduction_method})**")
+    _scatter_df = pd.DataFrame({
+        "x":       _cr.coords_2d[:, 0].tolist(),
+        "y":       _cr.coords_2d[:, 1].tolist(),
+        "cluster": [str(l) for l in _cr.cluster_labels],
+        "title":   _cr.titles,
+    })
+    # Streamlit's native scatter (uses Vega-Lite)
+    st.vega_lite_chart(
+        _scatter_df,
+        {
+            "mark": {"type": "point", "tooltip": True, "size": 60, "opacity": 0.7},
+            "encoding": {
+                "x": {"field": "x", "type": "quantitative", "axis": {"title": "dim 1"}},
+                "y": {"field": "y", "type": "quantitative", "axis": {"title": "dim 2"}},
+                "color": {"field": "cluster", "type": "nominal",
+                          "legend": {"title": "Cluster"}},
+                "tooltip": [
+                    {"field": "title",   "type": "nominal"},
+                    {"field": "cluster", "type": "nominal"},
+                ],
+            },
+        },
+        use_container_width=True,
+    )
 
 st.divider()
 st.caption(

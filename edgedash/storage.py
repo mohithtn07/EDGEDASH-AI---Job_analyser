@@ -29,20 +29,13 @@ log = logging.getLogger(__name__)
 # Backend detection — once at import time, logged clearly (rule 48: no secrets)
 # ---------------------------------------------------------------------------
 
-_DATABASE_URL: Optional[str] = os.environ.get("DATABASE_URL")
-_BACKEND: str = "postgres" if _DATABASE_URL else "sqlite"
+def _database_url() -> Optional[str]:
+    """Read DATABASE_URL live so dotenv can load after this module is imported."""
+    return os.environ.get("DATABASE_URL")
 
-# Log which backend is active at startup (host only for Postgres — no credentials)
-if _BACKEND == "postgres":
-    try:
-        from urllib.parse import urlparse
-        _parsed = urlparse(_DATABASE_URL)
-        log.info("storage backend: postgres @ %s%s", _parsed.hostname, _parsed.path)
-        print(f"  [storage] backend: postgres @ {_parsed.hostname}{_parsed.path}")
-    except Exception:
-        print("  [storage] backend: postgres")
-else:
-    print("  [storage] backend: sqlite (no DATABASE_URL set)")
+
+def _backend() -> str:
+    return "postgres" if _database_url() else "sqlite"
 
 
 # ---------------------------------------------------------------------------
@@ -59,7 +52,7 @@ def _pg_connect():
             "psycopg2 is not installed. Run: pip install psycopg2-binary"
         ) from exc
 
-    url = _DATABASE_URL
+    url = _database_url()
     # Supabase sometimes needs sslmode=require
     if "sslmode" not in (url or ""):
         if "supabase" in (url or "").lower():
@@ -247,7 +240,7 @@ def _connect(db_path: str) -> Generator[Any, None, None]:
     for Postgres it is ignored (DATABASE_URL provides the target).
     Yields a connection-like object with execute / executescript / commit / rollback.
     """
-    if _BACKEND == "postgres":
+    if _backend() == "postgres":
         raw = _pg_connect()
         conn = _PgConnection(raw)
     else:
@@ -274,7 +267,7 @@ def _now_iso() -> str:
 
 def _add_column_if_missing(conn: Any, table: str, column: str, col_type: str) -> None:
     """ALTER TABLE to add a column; no-op if it already exists."""
-    if _BACKEND == "postgres":
+    if _backend() == "postgres":
         # Postgres: check information_schema
         try:
             conn.execute(
@@ -304,7 +297,7 @@ def _add_column_if_missing(conn: Any, table: str, column: str, col_type: str) ->
 
 def _migrate_legacy_skill_gaps(conn: Any) -> None:
     """Rename old skill_gaps table if it has the legacy schema. SQLite only."""
-    if _BACKEND == "postgres":
+    if _backend() == "postgres":
         return  # Postgres installs won't have the legacy table
     tables = {
         row[0]
@@ -338,7 +331,8 @@ _CREATE_TABLES_SQLITE = """
         fit_score   INTEGER,
         fit_reason  TEXT,
         scored_at   TEXT,
-        components  TEXT
+        components  TEXT,
+        url_hash    TEXT
     );
 
     CREATE TABLE IF NOT EXISTS cycle_log (
@@ -380,6 +374,21 @@ _CREATE_TABLES_SQLITE = """
         duration_ms INTEGER,
         notes       TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS pipeline_runs (
+        run_id              TEXT PRIMARY KEY,
+        started_at          TEXT NOT NULL,
+        finished_at         TEXT,
+        duration_seconds    REAL,
+        listings_fetched    INTEGER,
+        duplicates_skipped  INTEGER,
+        listings_scored     INTEGER,
+        gemini_calls        INTEGER,
+        failures            INTEGER,
+        status              TEXT NOT NULL DEFAULT 'unknown',
+        error_message       TEXT,
+        source              TEXT NOT NULL DEFAULT 'live'
+    );
 """
 
 _CREATE_TABLES_POSTGRES = """
@@ -396,7 +405,8 @@ _CREATE_TABLES_POSTGRES = """
         fit_score   INTEGER,
         fit_reason  TEXT,
         scored_at   TEXT,
-        components  TEXT
+        components  TEXT,
+        url_hash    TEXT
     );
 
     CREATE TABLE IF NOT EXISTS cycle_log (
@@ -438,17 +448,47 @@ _CREATE_TABLES_POSTGRES = """
         duration_ms INTEGER,
         notes       TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS pipeline_runs (
+        run_id              TEXT PRIMARY KEY,
+        started_at          TEXT NOT NULL,
+        finished_at         TEXT,
+        duration_seconds    REAL,
+        listings_fetched    INTEGER,
+        duplicates_skipped  INTEGER,
+        listings_scored     INTEGER,
+        gemini_calls        INTEGER,
+        failures            INTEGER,
+        status              TEXT NOT NULL DEFAULT 'unknown',
+        error_message       TEXT,
+        source              TEXT NOT NULL DEFAULT 'live'
+    );
 """
+
+
+_INDEXES = [
+    # Dedup lookups go through url_hash on every fetch — index it.
+    "CREATE INDEX IF NOT EXISTS idx_listings_url_hash ON listings (url_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_listings_url ON listings (url)",
+    "CREATE INDEX IF NOT EXISTS idx_cycle_log_agent_finished ON cycle_log (agent, finished_at)",
+    "CREATE INDEX IF NOT EXISTS idx_gap_snapshots_run ON skill_gap_snapshots (run_id, computed_at)",
+    "CREATE INDEX IF NOT EXISTS idx_pipeline_runs_started ON pipeline_runs (started_at)",
+    "CREATE INDEX IF NOT EXISTS idx_pipeline_runs_status  ON pipeline_runs (status)",
+]
 
 
 def init_db(db_path: str) -> None:
     """Create all tables if they do not already exist. Safe to call on every startup."""
-    ddl = _CREATE_TABLES_POSTGRES if _BACKEND == "postgres" else _CREATE_TABLES_SQLITE
+    ddl = _CREATE_TABLES_POSTGRES if _backend() == "postgres" else _CREATE_TABLES_SQLITE
     with _connect(db_path) as conn:
         conn.executescript(ddl)
         _add_column_if_missing(conn, "listings", "scored_at", "TEXT")
         _add_column_if_missing(conn, "listings", "components", "TEXT")
+        _add_column_if_missing(conn, "listings", "url_hash", "TEXT")
         _migrate_legacy_skill_gaps(conn)
+        for stmt in _INDEXES:
+            conn.execute(stmt)
+        _backfill_url_hash(conn)
 
 
 # ---------------------------------------------------------------------------
@@ -459,6 +499,32 @@ def make_listing_id(source: str, url: str) -> str:
     """Stable, deterministic id — same source+url always hashes to the same value."""
     raw = f"{source}::{url}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def make_url_hash(url: str) -> str:
+    """Hash of the listing URL alone — used for indexed duplicate checks."""
+    return hashlib.sha256((url or "").strip().encode("utf-8")).hexdigest()[:16]
+
+
+def _row_get(row: Any, key: str, index: int) -> Any:
+    try:
+        return row[key]
+    except (KeyError, TypeError, IndexError):
+        return row[index]
+
+
+def _backfill_url_hash(conn: Any) -> None:
+    """Fill url_hash on rows that predate the column. Idempotent."""
+    rows = conn.execute(
+        "SELECT id, url FROM listings WHERE url_hash IS NULL OR url_hash = ''"
+    ).fetchall()
+    for row in rows:
+        listing_id = _row_get(row, "id", 0)
+        url = _row_get(row, "url", 1) or ""
+        conn.execute(
+            "UPDATE listings SET url_hash = ? WHERE id = ?",
+            (make_url_hash(url), listing_id),
+        )
 
 
 def upsert_listings(db_path: str, rows: List[dict]) -> int:
@@ -487,7 +553,7 @@ def upsert_listings(db_path: str, rows: List[dict]) -> int:
             # For simplicity we use the returned rowcount when > 0.
             cur = conn._compat if hasattr(conn, "_compat") else conn
             rc = getattr(cur, "rowcount", -1) if hasattr(conn, "_compat") else 1
-            if _BACKEND == "sqlite":
+            if _backend() == "sqlite":
                 # sqlite3 rowcount IS reliable for INSERT OR IGNORE
                 rc = conn.execute(
                     "SELECT changes()"
@@ -496,7 +562,7 @@ def upsert_listings(db_path: str, rows: List[dict]) -> int:
     # For Postgres we can't cheaply get exact new count without a SELECT;
     # return len(rows) and let the cycle log show the source count.
     # The important invariant (no duplicates) is enforced by ON CONFLICT.
-    if _BACKEND == "postgres":
+    if _backend() == "postgres":
         return len(rows)
     # For SQLite use the real count
     return _sqlite_upsert_count(db_path, rows)
@@ -533,22 +599,24 @@ def upsert_listings(db_path: str, rows: List[dict]) -> int:  # noqa: F811 — re
     if not rows:
         return 0
 
-    if _BACKEND == "postgres":
+    if _backend() == "postgres":
         sql = """
             INSERT INTO listings
                 (id, title, company, location, url, description,
-                 source, posted_at, fetched_at, fit_score, fit_reason)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 source, posted_at, fetched_at, fit_score, fit_reason, url_hash)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (id) DO NOTHING
         """
         new_count = 0
         with _connect(db_path) as conn:
             for row in rows:
+                url = row.get("url")
                 conn._compat.execute(sql, [
                     row.get("id"), row.get("title"), row.get("company"),
-                    row.get("location"), row.get("url"), row.get("description"),
+                    row.get("location"), url, row.get("description"),
                     row.get("source"), row.get("posted_at"), row.get("fetched_at"),
                     row.get("fit_score"), row.get("fit_reason"),
+                    row.get("url_hash") or make_url_hash(url or ""),
                 ])
                 # ON CONFLICT DO NOTHING: rowcount is 1 if inserted, 0 if ignored
                 new_count += conn._compat._cur.rowcount
@@ -557,15 +625,19 @@ def upsert_listings(db_path: str, rows: List[dict]) -> int:  # noqa: F811 — re
         sql = """
             INSERT OR IGNORE INTO listings
                 (id, title, company, location, url, description,
-                 source, posted_at, fetched_at, fit_score, fit_reason)
+                 source, posted_at, fetched_at, fit_score, fit_reason, url_hash)
             VALUES
                 (:id, :title, :company, :location, :url, :description,
-                 :source, :posted_at, :fetched_at, :fit_score, :fit_reason)
+                 :source, :posted_at, :fetched_at, :fit_score, :fit_reason, :url_hash)
         """
         new_count = 0
         with _connect(db_path) as conn:
             for row in rows:
-                cursor = conn.execute(sql, row)
+                payload = dict(row)
+                payload["url_hash"] = payload.get("url_hash") or make_url_hash(
+                    payload.get("url") or ""
+                )
+                cursor = conn.execute(sql, payload)
                 new_count += cursor.rowcount
         return new_count
 
@@ -699,7 +771,7 @@ def get_cached_extraction(db_path: str, desc_hash: str) -> Optional[str]:
 
 
 def set_cached_extraction(db_path: str, desc_hash: str, result_json: str) -> None:
-    if _BACKEND == "postgres":
+    if _backend() == "postgres":
         sql = (
             "INSERT INTO extraction_cache (desc_hash, result_json, cached_at) "
             "VALUES (%s, %s, %s) ON CONFLICT (desc_hash) DO UPDATE "
@@ -876,6 +948,85 @@ def get_recent_cycle_summaries(db_path: str, limit: int = 30) -> List[dict]:
         return [dict(r) for r in rows]
 
 
+def get_cycle_run_stats(db_path: str, limit: int = 30) -> List[dict]:
+    """
+    Cycle summaries with duration_s for the dashboard table + chart.
+    Oldest first so charts read left-to-right in time.
+    """
+    rows = list(reversed(get_recent_cycle_summaries(db_path, limit=limit)))
+    stats: List[dict] = []
+    for row in rows:
+        duration_s: Optional[float] = None
+        started = row.get("started_at") or ""
+        finished = row.get("finished_at") or ""
+        try:
+            t0 = datetime.fromisoformat(started)
+            t1 = datetime.fromisoformat(finished)
+            duration_s = round((t1 - t0).total_seconds(), 1)
+        except (TypeError, ValueError):
+            duration_s = None
+        stats.append({
+            "finished_at": (finished or "")[:19],
+            "status": row.get("status"),
+            "records_touched": row.get("records_touched") or 0,
+            "duration_s": duration_s,
+            "notes": row.get("notes") or "",
+        })
+    return stats
+
+
+def get_gap_headline(db_path: str) -> Optional[dict]:
+    """
+    One real skill-gap number from the latest snapshot: the most common
+    missing skill (highest listings_blocked) plus average listings_blocked
+    across skills in that snapshot.
+    """
+    gaps = get_latest_gap_snapshot(db_path, top_n=100)
+    if not gaps:
+        return None
+    most = max(gaps, key=lambda g: g.get("listings_blocked") or 0)
+    blocked_values = [g.get("listings_blocked") or 0 for g in gaps]
+    avg_blocked = sum(blocked_values) / len(blocked_values)
+    scored = 0
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM listings WHERE fit_score IS NOT NULL"
+        ).fetchone()
+        scored = row[0] if row else 0
+    return {
+        "most_common_skill": most.get("skill"),
+        "listings_blocked": most.get("listings_blocked") or 0,
+        "opportunity_cost": most.get("opportunity_cost") or 0,
+        "avg_listings_blocked": round(avg_blocked, 1),
+        "gap_skills": len(gaps),
+        "scored_listings": scored,
+        "computed_at": (most.get("computed_at") or "")[:19],
+    }
+
+
+def list_indexes(db_path: str) -> List[str]:
+    """Index names on the active backend — used by --check."""
+    with _connect(db_path) as conn:
+        if _backend() == "postgres":
+            rows = conn.execute(
+                """
+                SELECT indexname FROM pg_indexes
+                 WHERE tablename IN
+                    ('listings', 'cycle_log', 'skill_gap_snapshots')
+                 ORDER BY indexname
+                """
+            ).fetchall()
+            return [r[0] for r in rows]
+        rows = conn.execute(
+            """
+            SELECT name FROM sqlite_master
+             WHERE type = 'index' AND name IS NOT NULL
+             ORDER BY name
+            """
+        ).fetchall()
+        return [r[0] for r in rows]
+
+
 # ---------------------------------------------------------------------------
 # Query log
 # ---------------------------------------------------------------------------
@@ -911,13 +1062,126 @@ def count_queries_today(db_path: str) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Pipeline runs — monitoring
+# ---------------------------------------------------------------------------
+
+def upsert_pipeline_run(db_path: str, run: dict) -> None:
+    """
+    Insert or update a pipeline_runs row.
+    'run' must contain at minimum: run_id, started_at, status.
+    All other fields are optional and default to NULL.
+
+    Safe to call from run_cycle.py — any exception is caught by the caller
+    so a monitoring write failure never crashes the pipeline.
+    """
+    if _backend() == "postgres":
+        sql = """
+            INSERT INTO pipeline_runs
+                (run_id, started_at, finished_at, duration_seconds,
+                 listings_fetched, duplicates_skipped, listings_scored,
+                 gemini_calls, failures, status, error_message, source)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (run_id) DO UPDATE SET
+                finished_at        = EXCLUDED.finished_at,
+                duration_seconds   = EXCLUDED.duration_seconds,
+                listings_fetched   = EXCLUDED.listings_fetched,
+                duplicates_skipped = EXCLUDED.duplicates_skipped,
+                listings_scored    = EXCLUDED.listings_scored,
+                gemini_calls       = EXCLUDED.gemini_calls,
+                failures           = EXCLUDED.failures,
+                status             = EXCLUDED.status,
+                error_message      = EXCLUDED.error_message
+        """
+        with _connect(db_path) as conn:
+            conn._compat.execute(sql, [
+                run.get("run_id"), run.get("started_at"), run.get("finished_at"),
+                run.get("duration_seconds"), run.get("listings_fetched"),
+                run.get("duplicates_skipped"), run.get("listings_scored"),
+                run.get("gemini_calls"), run.get("failures"),
+                run.get("status", "unknown"), run.get("error_message"),
+                run.get("source", "live"),
+            ])
+    else:
+        sql = """
+            INSERT OR REPLACE INTO pipeline_runs
+                (run_id, started_at, finished_at, duration_seconds,
+                 listings_fetched, duplicates_skipped, listings_scored,
+                 gemini_calls, failures, status, error_message, source)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        with _connect(db_path) as conn:
+            conn.execute(sql, (
+                run.get("run_id"), run.get("started_at"), run.get("finished_at"),
+                run.get("duration_seconds"), run.get("listings_fetched"),
+                run.get("duplicates_skipped"), run.get("listings_scored"),
+                run.get("gemini_calls"), run.get("failures"),
+                run.get("status", "unknown"), run.get("error_message"),
+                run.get("source", "live"),
+            ))
+
+
+def get_pipeline_runs(db_path: str, limit: int = 90) -> List[dict]:
+    """
+    Return recent pipeline_runs rows, oldest-first (for time-series charts).
+    """
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT run_id, started_at, finished_at, duration_seconds,
+                   listings_fetched, duplicates_skipped, listings_scored,
+                   gemini_calls, failures, status, error_message, source
+              FROM pipeline_runs
+             ORDER BY started_at DESC
+             LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    # Return oldest-first for charts
+    return list(reversed([dict(r) for r in rows]))
+
+
+def get_pipeline_run_summary(db_path: str) -> dict:
+    """
+    Aggregate stats for the Pipeline Health page header metrics.
+    """
+    with _connect(db_path) as conn:
+        total_row = conn.execute("SELECT COUNT(*) FROM pipeline_runs").fetchone()
+        total = total_row[0] if total_row else 0
+
+        success_row = conn.execute(
+            "SELECT COUNT(*) FROM pipeline_runs WHERE status IN ('complete', 'pass', 'verified')"
+        ).fetchone()
+        successes = success_row[0] if success_row else 0
+
+        avg_dur_row = conn.execute(
+            "SELECT AVG(duration_seconds) FROM pipeline_runs "
+            "WHERE duration_seconds IS NOT NULL"
+        ).fetchone()
+        avg_dur = avg_dur_row[0] if avg_dur_row else None
+
+        last_row = conn.execute(
+            "SELECT status, started_at FROM pipeline_runs ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+
+    success_rate = (successes / total * 100) if total > 0 else None
+    return {
+        "total_runs":    total,
+        "successes":     successes,
+        "success_rate":  round(success_rate, 1) if success_rate is not None else None,
+        "avg_duration":  round(avg_dur, 1) if avg_dur is not None else None,
+        "last_status":   dict(last_row).get("status") if last_row else None,
+        "last_started":  dict(last_row).get("started_at") if last_row else None,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Table row counts — used by --check and health monitoring
 # ---------------------------------------------------------------------------
 
 def get_table_counts(db_path: str) -> dict:
     """Return a dict of table_name -> row_count for all main tables."""
     tables = ["listings", "cycle_log", "extraction_cache",
-              "skill_gap_snapshots", "query_log"]
+              "skill_gap_snapshots", "query_log", "pipeline_runs"]
     counts = {}
     with _connect(db_path) as conn:
         for t in tables:
@@ -939,22 +1203,17 @@ if __name__ == "__main__":
 
     load_dotenv()
 
-    # Re-detect backend after dotenv loads (module-level _BACKEND may be stale)
-    import os as _os
-    _active_url = _os.environ.get("DATABASE_URL")
-    _active_backend = "postgres" if _active_url else "sqlite"
-
     if "--migrate" in sys.argv:
         from edgedash.config import load_config
         cfg = load_config()
-        print(f"Running migration on {_active_backend}…")
+        print(f"Running migration on {_backend()}…")
         init_db(cfg.db_path)
         print("Migration complete. Tables created (or already exist).")
 
     elif "--check" in sys.argv:
         from edgedash.config import load_config
         cfg = load_config()
-        print(f"Backend : {_active_backend}")
+        print(f"Backend : {_backend()}")
 
         try:
             counts = get_table_counts(cfg.db_path)
@@ -962,6 +1221,34 @@ if __name__ == "__main__":
             print("Table row counts:")
             for table, count in counts.items():
                 print(f"  {table:<25} {count}")
+
+            indexes = list_indexes(cfg.db_path)
+            print("Indexes:")
+            if indexes:
+                for name in indexes:
+                    print(f"  {name}")
+            else:
+                print("  (none)")
+            url_hash_ok = any("url_hash" in n for n in indexes)
+            print(
+                f"  url_hash index: "
+                f"{'present' if url_hash_ok else 'MISSING — run --migrate'}"
+            )
+
+            headline = get_gap_headline(cfg.db_path)
+            print("Skill-gap headline:")
+            if headline:
+                print(
+                    f"  most common missing skill: {headline['most_common_skill']} "
+                    f"({headline['listings_blocked']} listings blocked)"
+                )
+                print(
+                    f"  avg listings blocked per gap skill: "
+                    f"{headline['avg_listings_blocked']}"
+                )
+                print(f"  snapshot: {headline['computed_at']}")
+            else:
+                print("  no gap snapshot yet")
         except Exception as exc:
             print(f"Connected: NO — {exc}")
             sys.exit(1)

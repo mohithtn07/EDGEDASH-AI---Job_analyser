@@ -32,3 +32,12 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Labeling — private score mapping (do not share before labeling is done)
+.labeling_scores.csv
+
+# Clustering — embedding cache (large binary, regenerated automatically)
+.embedding_cache.pkl
+
+# Pytest cache
+.pytest_cache/
