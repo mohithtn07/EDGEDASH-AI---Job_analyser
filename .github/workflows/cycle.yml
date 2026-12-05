@@ -32,7 +32,7 @@ jobs:
           cache: "pip"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements-pipeline.txt
 
       - name: Check secrets are set
         # Fails fast and visibly if DATABASE_URL or GEMINI_API_KEY are missing.
