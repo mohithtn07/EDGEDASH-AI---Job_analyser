@@ -33,6 +33,30 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Check secrets are set
+        # Fails fast and visibly if DATABASE_URL or GEMINI_API_KEY are missing.
+        # Prints only the backend host (never the password) per rule 48.
+        run: |
+          python -c "
+          import os, re, sys
+          url = os.environ.get('DATABASE_URL','')
+          key = os.environ.get('GEMINI_API_KEY','')
+          if not url:
+              print('ERROR: DATABASE_URL secret is not set. Set it in repo Settings -> Secrets -> Actions.')
+              sys.exit(1)
+          if not key:
+              print('ERROR: GEMINI_API_KEY secret is not set.')
+              sys.exit(1)
+          m = re.search(r'@([^/:@]+)', url)
+          host = m.group(1) if m else '?'
+          backend = 'postgres' if url else 'sqlite'
+          print(f'OK: DATABASE_URL set, backend={backend}, host={host}')
+          print(f'OK: GEMINI_API_KEY set ({len(key)} chars)')
+          "
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
       - name: Migrate database
         # Safe to run repeatedly — CREATE TABLE IF NOT EXISTS on every table.
         # Runs BEFORE the cycle so a fresh Postgres database is never a crash.
@@ -40,8 +64,11 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          # Rule 48: no step prints or echoes these values.
-          # GitHub masks secrets in logs automatically.
+
+      - name: Storage check
+        run: python -m edgedash.storage --check
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
 
       - name: Run cycle
         run: python run_cycle.py
@@ -55,6 +82,7 @@ jobs:
         run: python -m edgedash.health
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
       - name: Upload cycle log
         # Upload the log as a downloadable artifact so you can read what happened
