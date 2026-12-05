@@ -44,7 +44,7 @@ use_mock_fetcher: false
 
 # LLM provider: "gemini" (needs GEMINI_API_KEY in .env) or "ollama" (local, no key)
 llm_provider: "gemini"
-llm_model: "gemini-flash-latest"
+llm_model: "gemini-flash-lite-latest"
 
 # Seniority band you are targeting: junior | mid | senior | lead
 target_seniority: "mid"
