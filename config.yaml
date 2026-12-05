@@ -56,7 +56,7 @@ weight_location_fit: 0.15
 weight_recency: 0.15
 
 # Max listings scored per cycle (rule 21 — prevents cost blowups)
-score_batch_size: 8
+score_batch_size: 4
 
 # ---------------------------------------------------------------------------
 # Orchestration thresholds (rule 29 — the Orchestrator sets all limits).
@@ -70,7 +70,7 @@ fetch_max_pages: 5
 # Maximum listings fetched across all sources per cycle
 fetch_max_listings: 500
 # Maximum wall-clock seconds the Scorer may run per cycle
-score_max_seconds: 300
+score_max_seconds: 180
 # Maximum wall-clock seconds the GapAnalyzer may run per cycle
 analyse_max_seconds: 60
 

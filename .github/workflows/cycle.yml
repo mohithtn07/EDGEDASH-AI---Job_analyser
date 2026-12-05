@@ -10,12 +10,13 @@ on:
   # GitHub UI: Actions tab → EdgeDash Daily Cycle → Run workflow
   workflow_dispatch:
 
-# Hard job timeout — rule 51: idempotent, stays inside free-tier limits
-# 10 minutes is the cap; the cycle itself completes in under 3 minutes normally
+# Hard job timeout — the cycle must complete inside this window.
+# Fetching takes ~30s, scoring 4 listings at 8s/call = 32s, plus overhead.
+# 20 minutes gives enough headroom even if Gemini rate-limits once.
 jobs:
   run-cycle:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
 
     # No retry: rule 36 caps retries inside the cycle at MAX_VERIFY_RETRIES=1.
     # A workflow-level retry would multiply that cap — so there is none here.
