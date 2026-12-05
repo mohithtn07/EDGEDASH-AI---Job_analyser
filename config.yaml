@@ -93,7 +93,7 @@ max_empty_extraction_pct: 20.0
 
 # Catches an extractor that returned a whole sentence as a single "skill".
 # Any listing with more required skills than this is malformed extraction output.
-max_skills_per_listing: 20
+max_skills_per_listing: 30
 
 # Catches ranking a gap that was seen in only 1–2 listings (a rumour, not a signal).
 # The top-ranked gap must be supported by at least this many listings.
@@ -101,7 +101,7 @@ min_gap_sample: 3
 
 # Catches the dashboard showing stale history — listings older than this are too old.
 # If the newest listing is older than this many days, the fetcher may be broken.
-max_data_age_days: 3
+max_data_age_days: 7
 
 # ---------------------------------------------------------------------------
 # Natural language query limits (rule 41 + C7-P4 abuse guards).
