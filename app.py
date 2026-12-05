@@ -522,13 +522,47 @@ else:
     import pandas as pd
 
     _pr_df = pd.DataFrame(_pr_runs)
-    _pr_df["started_at"] = _pr_df["started_at"].astype(str).str[:16]
+
+    # Parse started_at to real datetime — strip the trailing Z so pandas parses it
+    _pr_df["started_at"] = (
+        _pr_df["started_at"]
+        .astype(str)
+        .str.replace("Z", "+00:00", regex=False)
+        .str[:25]
+    )
+    try:
+        _pr_df["started_at"] = pd.to_datetime(_pr_df["started_at"], utc=True)
+        _pr_df["started_at"] = _pr_df["started_at"].dt.strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        _pr_df["started_at"] = _pr_df["started_at"].astype(str).str[:16]
 
     # Chart 1: Run duration over time
     st.markdown("**Run duration over time (seconds)**")
     _dur_df = _pr_df[["started_at", "duration_seconds"]].dropna(subset=["duration_seconds"])
     if not _dur_df.empty:
-        st.line_chart(_dur_df.set_index("started_at")["duration_seconds"])
+        _dur_df = _dur_df.copy()
+        _dur_df["duration_seconds"] = pd.to_numeric(
+            _dur_df["duration_seconds"], errors="coerce"
+        )
+        _dur_df = _dur_df.dropna(subset=["duration_seconds"])
+        st.vega_lite_chart(
+            _dur_df,
+            {
+                "mark": {"type": "line", "point": True},
+                "encoding": {
+                    "x": {"field": "started_at", "type": "ordinal",
+                          "axis": {"labelAngle": -45, "title": "Run date"}},
+                    "y": {"field": "duration_seconds", "type": "quantitative",
+                          "axis": {"title": "Duration (s)"},
+                          "scale": {"zero": True}},
+                    "tooltip": [
+                        {"field": "started_at",     "type": "ordinal"},
+                        {"field": "duration_seconds","type": "quantitative"},
+                    ],
+                },
+            },
+            use_container_width=True,
+        )
     else:
         st.info("No duration data yet — available after the next live run.")
 
@@ -549,13 +583,14 @@ else:
     else:
         st.info("Failure counts not available for backfilled rows — available after the next live run.")
 
-    # Chart 4: Success rate rolling window
+    # Chart 4: Run status table
     st.markdown("**Run status**")
-    _status_df = _pr_df[["started_at", "status"]].copy()
-    _status_df["success"] = (_status_df["status"] == "complete").astype(int)
+    _status_df = _pr_df[["started_at", "status", "duration_seconds"]].copy()
     if not _status_df.empty:
         st.dataframe(
-            _status_df[["started_at", "status"]],
+            _status_df.rename(columns={
+                "started_at": "Run date", "status": "Status", "duration_seconds": "Duration (s)"
+            }),
             use_container_width=True,
             hide_index=True,
         )
