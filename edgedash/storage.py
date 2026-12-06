@@ -332,7 +332,8 @@ _CREATE_TABLES_SQLITE = """
         fit_reason  TEXT,
         scored_at   TEXT,
         components  TEXT,
-        url_hash    TEXT
+        url_hash    TEXT,
+        title_company_hash TEXT
     );
 
     CREATE TABLE IF NOT EXISTS cycle_log (
@@ -406,7 +407,8 @@ _CREATE_TABLES_POSTGRES = """
         fit_reason  TEXT,
         scored_at   TEXT,
         components  TEXT,
-        url_hash    TEXT
+        url_hash    TEXT,
+        title_company_hash TEXT
     );
 
     CREATE TABLE IF NOT EXISTS cycle_log (
@@ -470,6 +472,7 @@ _INDEXES = [
     # Dedup lookups go through url_hash on every fetch — index it.
     "CREATE INDEX IF NOT EXISTS idx_listings_url_hash ON listings (url_hash)",
     "CREATE INDEX IF NOT EXISTS idx_listings_url ON listings (url)",
+    "CREATE INDEX IF NOT EXISTS idx_listings_title_company ON listings (title_company_hash)",
     "CREATE INDEX IF NOT EXISTS idx_cycle_log_agent_finished ON cycle_log (agent, finished_at)",
     "CREATE INDEX IF NOT EXISTS idx_gap_snapshots_run ON skill_gap_snapshots (run_id, computed_at)",
     "CREATE INDEX IF NOT EXISTS idx_pipeline_runs_started ON pipeline_runs (started_at)",
@@ -485,10 +488,12 @@ def init_db(db_path: str) -> None:
         _add_column_if_missing(conn, "listings", "scored_at", "TEXT")
         _add_column_if_missing(conn, "listings", "components", "TEXT")
         _add_column_if_missing(conn, "listings", "url_hash", "TEXT")
+        _add_column_if_missing(conn, "listings", "title_company_hash", "TEXT")
         _migrate_legacy_skill_gaps(conn)
         for stmt in _INDEXES:
             conn.execute(stmt)
         _backfill_url_hash(conn)
+        _backfill_title_company_hash(conn)
 
 
 # ---------------------------------------------------------------------------
@@ -504,6 +509,20 @@ def make_listing_id(source: str, url: str) -> str:
 def make_url_hash(url: str) -> str:
     """Hash of the listing URL alone — used for indexed duplicate checks."""
     return hashlib.sha256((url or "").strip().encode("utf-8")).hexdigest()[:16]
+
+
+def make_title_company_hash(title: str, company: str) -> str:
+    """
+    Normalised hash of (title, company) — catches the same job posted with
+    different URLs (e.g. Arbeitnow re-posts with new slugs on each fetch).
+    Only populated when both title and company are non-empty.
+    Returns empty string when either is missing.
+    """
+    t = (title or "").lower().strip()
+    c = (company or "").lower().strip()
+    if not t or not c:
+        return ""
+    return hashlib.sha256(f"{t}::{c}".encode("utf-8")).hexdigest()[:16]
 
 
 def _row_get(row: Any, key: str, index: int) -> Any:
@@ -525,6 +544,72 @@ def _backfill_url_hash(conn: Any) -> None:
             "UPDATE listings SET url_hash = ? WHERE id = ?",
             (make_url_hash(url), listing_id),
         )
+
+
+def _backfill_title_company_hash(conn: Any) -> None:
+    """Fill title_company_hash on rows that predate the column. Idempotent."""
+    rows = conn.execute(
+        "SELECT id, title, company FROM listings "
+        "WHERE title_company_hash IS NULL OR title_company_hash = ''"
+    ).fetchall()
+    for row in rows:
+        listing_id = _row_get(row, "id", 0)
+        title   = _row_get(row, "title", 1) or ""
+        company = _row_get(row, "company", 2) or ""
+        tc_hash = make_title_company_hash(title, company)
+        if tc_hash:
+            conn.execute(
+                "UPDATE listings SET title_company_hash = ? WHERE id = ?",
+                (tc_hash, listing_id),
+            )
+
+
+def remove_title_company_duplicates(db_path: str) -> int:
+    """
+    Delete duplicate rows that share the same (title, company) hash,
+    keeping the row with the highest fit_score (or the earliest fetched_at
+    if none are scored).  Returns the number of rows deleted.
+    """
+    with _connect(db_path) as conn:
+        if _backend() == "postgres":
+            # Find ids to delete: for each duplicate group keep one id
+            conn.execute("""
+                DELETE FROM listings
+                WHERE id IN (
+                    SELECT id FROM (
+                        SELECT id,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY title_company_hash
+                                   ORDER BY COALESCE(fit_score, -1) DESC, fetched_at ASC
+                               ) AS rn
+                        FROM listings
+                        WHERE title_company_hash IS NOT NULL
+                          AND title_company_hash != ''
+                    ) ranked
+                    WHERE rn > 1
+                )
+            """)
+            cur = conn._compat if hasattr(conn, "_compat") else conn
+            deleted = getattr(cur, "rowcount", 0)
+        else:
+            conn.execute("""
+                DELETE FROM listings
+                WHERE id IN (
+                    SELECT id FROM (
+                        SELECT id,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY title_company_hash
+                                   ORDER BY COALESCE(fit_score, -1) DESC, fetched_at ASC
+                               ) AS rn
+                        FROM listings
+                        WHERE title_company_hash IS NOT NULL
+                          AND title_company_hash != ''
+                    )
+                    WHERE rn > 1
+                )
+            """)
+            deleted = conn.execute("SELECT changes()").fetchone()[0]
+    return deleted
 
 
 def upsert_listings(db_path: str, rows: List[dict]) -> int:
@@ -594,6 +679,9 @@ def _sqlite_upsert_count(db_path: str, rows: List[dict]) -> int:
 def upsert_listings(db_path: str, rows: List[dict]) -> int:  # noqa: F811 — replaces above
     """
     Insert listings, skipping duplicates. Returns count of new rows.
+    Two dedup checks applied in order:
+      1. Primary key (id = sha256(source::url)[:16]) — URL-level dedup
+      2. title_company_hash — catches same job posted with different URLs
     Single implementation that works for both backends.
     """
     if not rows:
@@ -603,42 +691,80 @@ def upsert_listings(db_path: str, rows: List[dict]) -> int:  # noqa: F811 — re
         sql = """
             INSERT INTO listings
                 (id, title, company, location, url, description,
-                 source, posted_at, fetched_at, fit_score, fit_reason, url_hash)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 source, posted_at, fetched_at, fit_score, fit_reason,
+                 url_hash, title_company_hash)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (id) DO NOTHING
         """
         new_count = 0
         with _connect(db_path) as conn:
+            # Build set of existing title_company_hashes for fast in-memory check
+            existing_tc = set()
+            tc_rows = conn.execute(
+                "SELECT title_company_hash FROM listings "
+                "WHERE title_company_hash IS NOT NULL AND title_company_hash != ''"
+            ).fetchall()
+            for r in tc_rows:
+                existing_tc.add(r[0])
+
             for row in rows:
-                url = row.get("url")
+                url     = row.get("url")
+                title   = row.get("title") or ""
+                company = row.get("company") or ""
+                tc_hash = make_title_company_hash(title, company)
+
+                # Skip if same (title, company) already in DB
+                if tc_hash and tc_hash in existing_tc:
+                    continue
+
                 conn._compat.execute(sql, [
-                    row.get("id"), row.get("title"), row.get("company"),
+                    row.get("id"), title, company,
                     row.get("location"), url, row.get("description"),
                     row.get("source"), row.get("posted_at"), row.get("fetched_at"),
                     row.get("fit_score"), row.get("fit_reason"),
                     row.get("url_hash") or make_url_hash(url or ""),
+                    tc_hash or None,
                 ])
-                # ON CONFLICT DO NOTHING: rowcount is 1 if inserted, 0 if ignored
-                new_count += conn._compat._cur.rowcount
+                rc = conn._compat._cur.rowcount
+                new_count += rc
+                if rc > 0 and tc_hash:
+                    existing_tc.add(tc_hash)
         return new_count
     else:
         sql = """
             INSERT OR IGNORE INTO listings
                 (id, title, company, location, url, description,
-                 source, posted_at, fetched_at, fit_score, fit_reason, url_hash)
+                 source, posted_at, fetched_at, fit_score, fit_reason,
+                 url_hash, title_company_hash)
             VALUES
                 (:id, :title, :company, :location, :url, :description,
-                 :source, :posted_at, :fetched_at, :fit_score, :fit_reason, :url_hash)
+                 :source, :posted_at, :fetched_at, :fit_score, :fit_reason,
+                 :url_hash, :title_company_hash)
         """
         new_count = 0
         with _connect(db_path) as conn:
+            existing_tc = {
+                row[0] for row in conn.execute(
+                    "SELECT title_company_hash FROM listings "
+                    "WHERE title_company_hash IS NOT NULL AND title_company_hash != ''"
+                ).fetchall()
+            }
             for row in rows:
+                url     = row.get("url") or ""
+                title   = row.get("title") or ""
+                company = row.get("company") or ""
+                tc_hash = make_title_company_hash(title, company)
+
+                if tc_hash and tc_hash in existing_tc:
+                    continue
+
                 payload = dict(row)
-                payload["url_hash"] = payload.get("url_hash") or make_url_hash(
-                    payload.get("url") or ""
-                )
+                payload["url_hash"]           = payload.get("url_hash") or make_url_hash(url)
+                payload["title_company_hash"] = tc_hash or None
                 cursor = conn.execute(sql, payload)
                 new_count += cursor.rowcount
+                if cursor.rowcount > 0 and tc_hash:
+                    existing_tc.add(tc_hash)
         return new_count
 
 

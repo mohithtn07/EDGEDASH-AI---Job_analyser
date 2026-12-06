@@ -40,7 +40,10 @@ def _seniority_distance(a: str, b: str) -> int:
 def _skill_match(facts: dict, my_skills: list[str]) -> float:
     """
     Fraction of required skills the candidate has, with nice-to-have at 1/3 weight.
-    Handles empty required_skills without dividing by zero.
+
+    Returns 0.0 when there are no required skills — a vague listing with no
+    stated requirements must not outscore listings where the candidate matched
+    real skills.  Nice-to-have alone is not counted.
     """
     required = facts.get("required_skills") or []
     nice = facts.get("nice_to_have") or []
@@ -48,13 +51,16 @@ def _skill_match(facts: dict, my_skills: list[str]) -> float:
     # Normalise both sides to lowercase for comparison
     my_lower = {s.lower().strip() for s in my_skills}
 
-    if not required and not nice:
-        return 0.5  # no skill data — neutral, not penalised
+    if not required:
+        # No required skills extracted.  Could be a genuinely vague listing
+        # or an extraction gap.  Either way, return 0.0 so listings with real
+        # skill data rank above it.  Nice-to-have alone does not count.
+        return 0.0
 
     req_matched = sum(1 for s in required if s in my_lower)
     nice_matched = sum(1 for s in nice if s in my_lower)
 
-    req_score = req_matched / len(required) if required else 1.0
+    req_score = req_matched / len(required)
     nice_score = (nice_matched / len(nice)) * (1 / 3) if nice else 0.0
 
     # Weight required heavily; nice-to-have is additive bonus capped at 1.0
